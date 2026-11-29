@@ -1,0 +1,207 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if type(_G.__VeeAutoTrickCleanup) == "function" then pcall(_G.__VeeAutoTrickCleanup) end
+
+local Config = {
+	Enabled = true,
+	IgnoreKillers = true,
+	KillerIgnoreDistance = 15,
+	KillerCloseRadius = 8.5,
+	MinInterval = 0.30,
+	HoldTime = 0.05,
+}
+
+local state = {
+	running = true,
+	activeVee = false,
+	lastCheck = 0,
+	lastTrick = 0,
+	conns = {},
+	actorsMod = nil,
+	sprintingMod = nil,
+}
+
+local function getActor(char)
+	if not state.actorsMod then
+		local ok, mod = pcall(function()
+			return require(ReplicatedStorage.Modules.Gameplay.Actors)
+		end)
+		if ok and type(mod) == "table" then state.actorsMod = mod end
+	end
+	local cur = state.actorsMod and state.actorsMod.CurrentActors
+	if type(cur) ~= "table" then return nil end
+	if type(cur[LocalPlayer]) == "table" then return cur[LocalPlayer] end
+	for _, act in pairs(cur) do
+		if type(act) == "table" and (act.Player == LocalPlayer or (char and act.Rig == char)) then
+			return act
+		end
+	end
+end
+
+local function isMatchVeeronica(char)
+	char = char or LocalPlayer.Character
+	local hum = char and char.Parent and char:FindFirstChildOfClass("Humanoid")
+	if not (hum and hum.Health > 0) then return false end
+
+	local pf = workspace:FindFirstChild("Players")
+	local sf, kf = pf and pf:FindFirstChild("Survivors"), pf and pf:FindFirstChild("Killers")
+	if (kf and char:IsDescendantOf(kf)) or not (sf and char:IsDescendantOf(sf)) then return false end
+
+	if char.Name == "Veeronica" or char:GetAttribute("CharacterName") == "Veeronica" or hum:GetAttribute("Clanker") == true then
+		return true
+	end
+	local act = getActor(char)
+	return act and act.ActorName == "Veeronica" or false
+end
+
+local function nearKiller(char)
+	if not Config.IgnoreKillers then return false end
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local kf = hrp and workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Killers")
+	if not kf then return false end
+
+	local v = hrp.AssemblyLinearVelocity
+	local flatV = Vector3.new(v.X, 0, v.Z)
+	local flatL = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+	local dir = (flatV.Magnitude > 1 and flatV.Unit) or (flatL.Magnitude > 0.01 and flatL.Unit) or Vector3.new(0, 0, -1)
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = { kf }
+	local hit = workspace:Raycast(hrp.Position, dir * Config.KillerIgnoreDistance, params)
+	if hit and hit.Instance then
+		local kHum = hit.Instance:FindFirstAncestorOfClass("Model") and hit.Instance:FindFirstAncestorOfClass("Model"):FindFirstChildOfClass("Humanoid")
+		if not kHum or kHum.Health > 0 then return true end
+	end
+
+	for _, k in ipairs(kf:GetChildren()) do
+		if k:IsA("Model") and k ~= char then
+			local kHrp = k:FindFirstChild("HumanoidRootPart") or k.PrimaryPart
+			local kHum = k:FindFirstChildOfClass("Humanoid")
+			if kHrp and (not kHum or kHum.Health > 0) then
+				local off = kHrp.Position - hrp.Position
+				local flatOff = Vector3.new(off.X, 0, off.Z)
+				local d = flatOff.Magnitude
+				if math.abs(off.Y) <= 8 and (d <= Config.KillerCloseRadius or (d <= Config.KillerIgnoreDistance and d > 0.01 and dir:Dot(flatOff.Unit) >= 0.40)) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function triggerTrick()
+	if not state.sprintingMod then
+		local ok, mod = pcall(function()
+			return require(ReplicatedStorage.Systems.Character.Game.Sprinting)
+		end)
+		if ok and type(mod) == "table" then state.sprintingMod = mod end
+	end
+
+	local mb = state.sprintingMod and rawget(state.sprintingMod, "MobileButton")
+	if typeof(mb) == "Instance" and mb:IsA("GuiButton") and mb.Visible and type(firesignal) == "function" then
+		pcall(firesignal, mb.MouseButton1Down)
+		task.delay(Config.HoldTime, function() pcall(firesignal, mb.MouseButton1Up) end)
+		return
+	end
+
+	pcall(function()
+		ContextActionService:CallFunction("TrickInput", Enum.UserInputState.Begin, nil)
+		task.delay(Config.HoldTime, function()
+			pcall(ContextActionService.CallFunction, ContextActionService, "TrickInput", Enum.UserInputState.End, nil)
+		end)
+	end)
+end
+
+local function canTrick(char)
+	local act = getActor(char)
+	local st = act and type(act.State) == "table" and act.State
+	if not (st and st.isSkating == true) then return false, 1 end
+	local rig = (typeof(act.Rig) == "Instance" and act.Rig) or char
+	local hl = (type(act.Instances) == "table" and act.Instances.Sk8Highlight) or rig:FindFirstChild("Sk8Highlight")
+	local ready = typeof(hl) == "Instance" and hl:IsA("Highlight") and hl.Adornee == rig
+	local cd = (type(act.Config) == "table" and tonumber(act.Config.Sk8TrickCooldown)) or 1
+	return ready, cd
+end
+
+local parentGui = (type(gethui) == "function" and gethui()) or CoreGui
+if parentGui:FindFirstChild("VeeAutoTrickUI") then parentGui.VeeAutoTrickUI:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name, sg.ResetOnSpawn, sg.Enabled, sg.Parent = "VeeAutoTrickUI", false, false, parentGui
+
+local btn = Instance.new("TextButton")
+btn.Size, btn.Position = UDim2.fromOffset(140, 32), UDim2.new(0.5, -70, 0.14, 0)
+btn.Font, btn.TextSize, btn.TextColor3, btn.Parent = Enum.Font.GothamBold, 12, Color3.fromRGB(245, 245, 250), sg
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+local stroke = Instance.new("UIStroke", btn)
+stroke.Thickness = 1.5
+
+local function updateUI()
+	btn.Text = Config.Enabled and "Auto Trick: ON" or "Auto Trick: OFF"
+	btn.BackgroundColor3 = Config.Enabled and Color3.fromRGB(32, 130, 88) or Color3.fromRGB(52, 54, 64)
+	stroke.Color = Config.Enabled and Color3.fromRGB(90, 235, 165) or Color3.fromRGB(130, 135, 150)
+end
+updateUI()
+
+local dragging, moved, dragInput, dragStart, btnStart = false, false, nil, nil, nil
+state.conns[#state.conns + 1] = btn.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		dragging, moved, dragInput, dragStart, btnStart = true, false, inp, inp.Position, btn.Position
+	end
+end)
+state.conns[#state.conns + 1] = UserInputService.InputChanged:Connect(function(inp)
+	if not dragging or not dragStart or not btnStart then return end
+	if inp == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and inp.UserInputType == Enum.UserInputType.MouseMovement) then
+		local d = inp.Position - dragStart
+		if (d.X * d.X + d.Y * d.Y) > 64 then moved = true end
+		if moved then btn.Position = UDim2.new(btnStart.X.Scale, btnStart.X.Offset + d.X, btnStart.Y.Scale, btnStart.Y.Offset + d.Y) end
+	end
+end)
+state.conns[#state.conns + 1] = UserInputService.InputEnded:Connect(function(inp)
+	if dragging and inp == dragInput then dragging, dragInput = false, nil end
+end)
+state.conns[#state.conns + 1] = btn.Activated:Connect(function()
+	if moved then moved = false return end
+	Config.Enabled = not Config.Enabled
+	updateUI()
+end)
+state.conns[#state.conns + 1] = LocalPlayer.CharacterRemoving:Connect(function()
+	state.activeVee = false
+	sg.Enabled = false
+end)
+
+state.conns[#state.conns + 1] = RunService.Heartbeat:Connect(function()
+	if not state.running then return end
+	local now = os.clock()
+	local char = LocalPlayer.Character
+	if now - state.lastCheck >= 0.20 then
+		state.lastCheck = now
+		state.activeVee = isMatchVeeronica(char)
+		sg.Enabled = state.activeVee
+	end
+	if not (state.activeVee and Config.Enabled) then return end
+	local ready, cd = canTrick(char)
+	if not ready or nearKiller(char) then return end
+	if now - state.lastTrick >= math.max(Config.MinInterval, cd * 0.30) then
+		state.lastTrick = now
+		triggerTrick()
+	end
+end)
+
+_G.__VeeAutoTrickCleanup = function()
+	state.running, state.activeVee = false, false
+	for i = #state.conns, 1, -1 do
+		local c = state.conns[i]
+		state.conns[i] = nil
+		if c and c.Connected then c:Disconnect() end
+	end
+	if sg and sg.Parent then sg:Destroy() end
+end
